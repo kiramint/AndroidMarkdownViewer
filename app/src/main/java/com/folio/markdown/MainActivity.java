@@ -3,6 +3,7 @@ package com.folio.markdown;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
 import android.content.Intent;
 import android.content.res.ColorStateList;
 import android.graphics.Color;
@@ -10,8 +11,10 @@ import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
 import android.net.Uri;
+import android.os.BadParcelableException;
 import android.os.Build;
 import android.os.Bundle;
+import android.os.Parcelable;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -31,8 +34,10 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.util.ArrayDeque;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -56,6 +61,7 @@ public final class MainActivity extends Activity {
     private TextView title;
     private WebView web;
     private Uri currentPage;
+    private AlertDialog sharedFilePicker;
     private int requestVersion;
     private boolean busy;
 
@@ -93,6 +99,7 @@ public final class MainActivity extends Activity {
 
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
+        if (sharedFilePicker != null) sharedFilePicker.dismiss();
         setIntent(intent);
         accept(intent);
     }
@@ -109,18 +116,86 @@ public final class MainActivity extends Activity {
     }
 
     private void accept(Intent intent) {
-        Uri uri = null;
-        if (Intent.ACTION_VIEW.equals(intent.getAction())) {
-            uri = intent.getData();
-        } else if (Intent.ACTION_SEND.equals(intent.getAction())) {
-            uri = Build.VERSION.SDK_INT >= 33
-                    ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
-                    : intent.getParcelableExtra(Intent.EXTRA_STREAM);
+        String action = intent.getAction();
+        if (Intent.ACTION_VIEW.equals(action) && intent.getData() != null) {
+            openIncomingFile(intent.getData(), intent);
+        } else if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+            List<Uri> files = sharedFiles(intent, Intent.ACTION_SEND_MULTIPLE.equals(action));
+            if (files.isEmpty()) {
+                toast("请在分享来源中选择 Markdown 或 ZIP 文件。");
+            } else if (files.size() == 1) {
+                openIncomingFile(files.get(0), intent);
+            } else {
+                chooseSharedFile(files, intent);
+            }
         }
-        if (uri != null) {
-            rememberGrant(uri, intent.getFlags());
-            open(uri, intent.getType(), false, null, null);
+    }
+
+    private void openIncomingFile(Uri uri, Intent intent) {
+        rememberGrant(uri, intent.getFlags());
+        open(uri, intent.getType(), false, null, null);
+    }
+
+    private static List<Uri> sharedFiles(Intent intent, boolean multiple) {
+        Set<Uri> files = new LinkedHashSet<>();
+        try {
+            if (multiple) {
+                List<?> streams = Build.VERSION.SDK_INT >= 33
+                        ? intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri.class)
+                        : intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (streams != null) streams.forEach(item -> addSharedUri(files, item));
+            } else {
+                Parcelable stream = Build.VERSION.SDK_INT >= 33
+                        ? intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri.class)
+                        : intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                addSharedUri(files, stream);
+            }
+        } catch (BadParcelableException ignored) {
+            // The sender may still have supplied a readable URI in ClipData.
         }
+
+        ClipData clip = intent.getClipData();
+        if (files.isEmpty() && clip != null) {
+            for (int index = 0; index < clip.getItemCount(); index++) {
+                addSharedUri(files, clip.getItemAt(index).getUri());
+            }
+        }
+        if (files.isEmpty()) addSharedUri(files, intent.getData());
+        return List.copyOf(files);
+    }
+
+    private static void addSharedUri(Set<Uri> files, Object value) {
+        if (value instanceof Uri uri && ("content".equals(uri.getScheme()) || "file".equals(uri.getScheme()))) {
+            files.add(uri);
+        }
+    }
+
+    private void chooseSharedFile(List<Uri> files, Intent intent) {
+        int version = ++requestVersion;
+        busy = true;
+        worker.execute(() -> {
+            String[] names = new String[files.size()];
+            for (int index = 0; index < files.size(); index++) {
+                String name;
+                try {
+                    name = DocumentSet.fileName(getContentResolver(), files.get(index));
+                } catch (RuntimeException unavailable) {
+                    name = "";
+                }
+                names[index] = name.isEmpty() ? "文件 " + (index + 1) : name;
+            }
+            runOnUiThread(() -> {
+                if (isDestroyed() || version != requestVersion) return;
+                busy = false;
+                sharedFilePicker = new AlertDialog.Builder(this).setTitle("打开分享的文件")
+                        .setItems(names, (dialog, index) -> openIncomingFile(files.get(index), intent))
+                        .setNegativeButton("取消", null).create();
+                sharedFilePicker.setOnDismissListener(dialog -> {
+                    if (sharedFilePicker == dialog) sharedFilePicker = null;
+                });
+                sharedFilePicker.show();
+            });
+        });
     }
 
     private void pickFile() {

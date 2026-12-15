@@ -273,7 +273,7 @@ final class DocumentSet implements AutoCloseable {
         return value.toLowerCase(Locale.ROOT);
     }
 
-    private static String fileName(ContentResolver resolver, Uri uri) {
+    static String fileName(ContentResolver resolver, Uri uri) {
         if ("content".equals(uri.getScheme())) {
             try (Cursor cursor = resolver.query(uri, new String[]{OpenableColumns.DISPLAY_NAME}, null, null, null)) {
                 if (cursor != null && cursor.moveToFirst()) {
